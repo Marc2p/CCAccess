@@ -9,6 +9,9 @@ def selftest() -> int:
 
     import ccaccess.caldav_client  # noqa: F401
     import ccaccess.carddav  # noqa: F401
+    import ccaccess.google_auth  # noqa: F401
+    import ccaccess.google_calendar  # noqa: F401
+    import ccaccess.google_contacts  # noqa: F401
 
     backend = keyring.get_keyring()
     print("llavero:", type(backend).__module__, type(backend).__name__)

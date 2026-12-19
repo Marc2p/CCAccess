@@ -20,6 +20,9 @@ from PySide6.QtWidgets import (
 
 from ccaccess.caldav_client import CalDavClient, Calendar, caldav_url_from
 from ccaccess.carddav import AddressBook, CardDavClient, Contact, DavError, describe_vcard
+from ccaccess.google_auth import GoogleAuthSession, default_oauth_client, revoke_token
+from ccaccess.google_calendar import GoogleCalendarClient
+from ccaccess.google_contacts import GoogleContactsClient
 from ccaccess.ui.calendar_tab import CalendarTab
 from ccaccess.ui.account_dialog import AccountDialog
 from ccaccess.ui.contact_dialog import ContactDialog
@@ -32,7 +35,14 @@ from ccaccess.ui.dialogs import (
     make_readonly_navigable,
     report_import,
 )
-from ccaccess.ui.account_store import Account, clear_account, load_account, save_account
+from ccaccess.ui.account_store import (
+    Account,
+    PROVIDER_GOOGLE,
+    clear_account,
+    load_account,
+    save_account,
+    update_google_refresh_token,
+)
 from ccaccess.ui.announce import announce
 from ccaccess.ui.manual_dialog import ManualDialog
 from ccaccess import __version__, updater
@@ -310,7 +320,15 @@ class MainWindow(QMainWindow):
         if updater.is_frozen():
             QTimer.singleShot(3000, self.check_updates)
         self.account = load_account()
-        if self.account and self.account.password:
+        ready = bool(
+            self.account
+            and (
+                self.account.oauth_refresh_token
+                if self.account.provider == PROVIDER_GOOGLE
+                else self.account.password
+            )
+        )
+        if ready:
             self.connect_account()
         else:
             self.edit_account()
@@ -323,15 +341,20 @@ class MainWindow(QMainWindow):
             self.connect_account()
 
     def wipe_data(self) -> None:
-        if not confirm(
-            self,
-            "Borrar datos guardados",
-            "Se borrarán del disco la URL, el usuario y la contraseña guardados. "
-            "Tus contactos y eventos en el servidor no se tocan. ¿Continuar?",
-            "&Borrar",
-        ):
+        is_google = bool(self.account and self.account.provider == PROVIDER_GOOGLE)
+        prompt = (
+            "Se borrarán del equipo la sesión y las credenciales de Google guardadas. "
+            "Tus contactos y eventos en Google no se tocan. ¿Continuar?"
+            if is_google
+            else "Se borrarán del disco la URL, el usuario y la contraseña guardados. "
+            "Tus contactos y eventos en el servidor no se tocan. ¿Continuar?"
+        )
+        if not confirm(self, "Borrar datos guardados", prompt, "&Borrar"):
             return
+        token = self.account.oauth_refresh_token if is_google and self.account else ""
         clear_account()
+        if token:
+            self._run_silent(lambda: revoke_token(token), lambda _r: None)
         self.account = None
         self.client = None
         self.books = []
@@ -352,6 +375,34 @@ class MainWindow(QMainWindow):
         if not self.account:
             return self.edit_account()
         a = self.account
+        if a.provider == PROVIDER_GOOGLE:
+            cid, secret = (
+                (a.oauth_client_id, a.oauth_client_secret)
+                if a.oauth_client_id
+                else default_oauth_client()
+            )
+            if not cid or not a.oauth_refresh_token:
+                return self.edit_account()
+            auth = GoogleAuthSession(
+                cid,
+                secret,
+                a.oauth_refresh_token,
+                on_refresh_token=update_google_refresh_token,
+            )
+            client = GoogleContactsClient(auth)
+            self.client = client
+            self.say("Conectando con Google…")
+            self.detail.setPlainText("Conectando con Google…")
+            self._run(client.discover_addressbooks, self._on_books)
+
+            cal_client = GoogleCalendarClient(auth)
+            self._start_job(
+                cal_client.discover_calendars,
+                lambda cals: self._on_calendars(cal_client, cals),
+                lambda msg: self.say(f"Calendarios de Google: {msg}"),
+            )
+            return
+
         client = CardDavClient(a.url, a.username, a.password)
         self.client = client
         self.say("Conectando con el servidor…")

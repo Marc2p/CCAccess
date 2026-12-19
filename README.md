@@ -1,6 +1,6 @@
 # CCAccess
 
-Aplicación de escritorio para gestionar **contactos** y **calendario** de cualquier servidor **CardDAV/CalDAV** (Nextcloud, Radicale, Baïkal, mailbox.org…). Pensada desde el principio para **lectores de pantalla** usando las pautas **WCAG 2.2** para garantizar accesibilidad.
+Aplicación de escritorio para gestionar **contactos** y **calendario** de cualquier servidor **CardDAV/CalDAV** (Nextcloud, Radicale, Baïkal, mailbox.org…) y también de cuentas de **Google** (Contactos y Google Calendar mediante OAuth 2.0). Pensada desde el principio para **lectores de pantalla** usando las pautas **WCAG 2.2** para garantizar accesibilidad.
 
 La idea vino porque uso [DAVx⁵](https://www.davx5.com/) en Android y necesitaba algo accesible que funcionara en el ordenador y que se sincronizara con el servidor.
 
@@ -8,8 +8,8 @@ La idea vino porque uso [DAVx⁵](https://www.davx5.com/) en Android y necesitab
 
 ## Funciones
 
-- Cuenta con URL, usuario y contraseña. La contraseña se guarda en el llavero del sistema.
-- **Contactos:** lista con búsqueda, detalles completos, crear, editar y eliminar. El editor, en tres pestañas, cubre nombre (prefijo, nombre de pila, segundo nombre, apellidos, sufijo, apodo), organización, cargo, función, teléfonos, correos, direcciones, webs, mensajería, cumpleaños, aniversario, categorías y nota. Los campos repetibles se escriben uno por línea, con tipo opcional: `móvil: 600 000 000`, `trabajo: ana@empresa.com`, `casa: Calle 1; Madrid; Madrid; 28001; España`. Lo que la app no muestra (foto, campos personalizados) se conserva al guardar.
+- Cuenta **CardDAV/CalDAV** (URL, usuario y contraseña) o cuenta de **Google** (inicio de sesión OAuth 2.0 en el navegador del sistema). Contraseñas, secretos y tokens se guardan únicamente en el llavero del sistema.
+- **Contactos:** lista con búsqueda, detalles completos, crear, editar y eliminar. En Google se muestran «Contactos de Google» y tus etiquetas como libretas en el desplegable. El editor, en tres pestañas, cubre nombre (prefijo, nombre de pila, segundo nombre, apellidos, sufijo, apodo), organización, cargo, función, teléfonos, correos, direcciones, webs, mensajería, cumpleaños, aniversario, categorías y nota. Los campos repetibles se escriben uno por línea, con tipo opcional: `móvil: 600 000 000`, `trabajo: ana@empresa.com`, `casa: Calle 1; Madrid; Madrid; 28001; España`. Lo que la app no muestra (foto, campos personalizados) se conserva al guardar.
 - **Calendario:** agenda agrupada por día (7, 30 o 90 días), con recurrencias expandidas. Crear, editar y eliminar eventos, de hora o de todo el día.
 - **Repeticiones:** los eventos pueden repetirse cada día, semana (con los días que quieras, por ejemplo `L X`), mes o año, cada cierto intervalo y hasta una fecha o un número de veces. Al editar o eliminar un evento que se repite, la app pregunta si afecta a **solo ese evento**, a **ese y los siguientes** o a **toda la serie**. Mover la fecha u hora de la serie entera la desplaza completa. Las excepciones (una ocurrencia cambiada o borrada) se guardan como las entienden otros clientes de calendario. Las reglas más complejas (por ejemplo «el primer lunes de cada mes») se muestran, se respetan y se conservan, pero no se editan.
 - **Buscar y moverte por la agenda:** el campo **Buscar evento** filtra por título, lugar y descripción sin distinguir mayúsculas ni tildes (`jose` encuentra `José`), dentro del periodo mostrado. **Ir a la fecha** (`dd/mm/aaaa`) lleva la agenda a otro día, pasado o futuro, y **Hoy** vuelve al día actual. La búsqueda de contactos también ignora las tildes.
@@ -60,17 +60,36 @@ El `.exe` comprueba al arrancar si hay una versión nueva en GitHub y te lo ofre
 
 ## Configurar tu cuenta
 
-Abre **Archivo > Cuenta** (`Ctrl+Shift+A`) e introduce:
+Abre **Archivo > Cuenta** (`Ctrl+Shift+A`) y elige el **Tipo de cuenta**:
+
+### Servidor CardDAV/CalDAV
 
 - **URL:** la dirección DAV de tu servidor. Para contactos, mailbox.org usa `https://dav.mailbox.org/carddav/`. La de calendario se deduce cambiando `/carddav/` por `/caldav/`; si tu proveedor usa otra dirección para calendarios, escríbela en **URL de calendarios (opcional)**. Si el servidor rechaza la URL, se prueba también `/.well-known/carddav` y `/.well-known/caldav`. **iCloud (sin probar aún):** contactos `https://contacts.icloud.com`, calendarios `https://caldav.icloud.com` (se deduce sola) y una contraseña específica de app generada en appleid.apple.com, no la de tu Apple ID. En Nextcloud suele ser `https://tu-servidor/remote.php/dav`.
 - **Usuario y contraseña.** Si tu servidor usa verificación en dos pasos, crea una contraseña de aplicación.
+
+### Cuenta de Google (OAuth 2.0)
+
+Google exige autenticación mediante **OAuth 2.0** (no acepta usuario y contraseña ni contraseñas de aplicación para Contactos y Calendario). CCAccess usa las APIs oficiales (**Google People API** y **Google Calendar API**) con PKCE y redirección local en `127.0.0.1` abriendo tu navegador predeterminado; nunca almacena tu contraseña de Google.
+
+Si la compilación no incluye credenciales oficiales de proyecto, puedes usar tus propias credenciales gratuitas de Google Cloud en unos minutos:
+
+1. Entra en [Google Cloud Console](https://console.cloud.google.com/) y crea un proyecto (por ejemplo `CCAccess`).
+2. En **API y servicios > Biblioteca**, busca y habilita **Google People API** y **Google Calendar API**.
+3. En **Google Auth Platform** (o **Pantalla de consentimiento de OAuth**):
+   - Elige público **Externo**, indica un nombre de app y tu correo.
+   - En **Acceso a datos / Permisos (Scopes)**, añade `https://www.googleapis.com/auth/contacts`, `https://www.googleapis.com/auth/calendar` y `https://www.googleapis.com/auth/userinfo.email`.
+   - En **Usuarios de prueba**, añade tu cuenta de Google. *(Nota: mientras el proyecto esté en modo «Prueba», Google caduca la sesión cada 7 días; si prefieres no reautorizar cada semana, cambia el estado a «En producción» en tu proyecto personal y acepta la advertencia de app sin verificar la primera vez).*
+4. En **Credenciales > Crear credenciales > ID de cliente de OAuth**, elige tipo **Aplicación de escritorio** y descarga el archivo `.json` (o copia el *ID de cliente* y el *Secreto de cliente*).
+5. En CCAccess (**Archivo > Cuenta > Cuenta de Google**), pulsa **Cargar archivo JSON de Google…** (o pega ID y Secreto), pulsa **Conectar** y autoriza en el navegador. Si ya estabas conectado y quieres cambiar de cuenta o renovar permisos, pulsa **Volver a autorizar…** (o **Cancelar** para salir sin cambios).
+
+*(Para desarrolladores/mantenedores: también se pueden proporcionar credenciales predeterminadas mediante las variables de entorno `CCACCESS_GOOGLE_CLIENT_ID` y `CCACCESS_GOOGLE_CLIENT_SECRET`, o configurándolas en `ccaccess/google_auth.py` en compilaciones oficiales).*
 
 ## Dónde se guardan los datos
 
 | Dato | Windows | Linux | macOS |
 | --- | --- | --- | --- |
-| URL y usuario | Registro: `HKCU\Software\CCAccess` | `~/.config/CCAccess/` | `~/Library/Preferences/` |
-| Contraseña | Administrador de credenciales | Servicio de secretos del escritorio | Llavero |
+| Tipo de cuenta, URL, usuario y Client ID de Google | Registro: `HKCU\Software\CCAccess` | `~/.config/CCAccess/` | `~/Library/Preferences/` |
+| Contraseña DAV, Client Secret y token OAuth de Google | Administrador de credenciales | Servicio de secretos del escritorio | Llavero |
 
 ## Ejecutar desde el código fuente
 
@@ -115,6 +134,7 @@ GitHub Actions ejecuta los tests, construye el `.exe`, lo prueba con `--selftest
 - Los avisos solo suenan con CCAccess abierto, y solo se edita un aviso por evento (el primero que cuente desde el inicio); los demás se conservan tal cual. Los pospuestos o descartados se olvidan al cerrar la aplicación.
 - Al importar, los repetidos se detectan porque el servidor rechaza un identificador que ya existe (Radicale lo hace). Si tu servidor lo aceptara, importar dos veces el mismo archivo podría duplicar elementos.
 - Sin caché: hace falta conexión para ver cualquier dato.
+- En Google, los calendarios de solo lectura (por ejemplo festivos o suscritos) se muestran pero no se pueden editar, y las fotos de contacto se conservan sin editarse. Para evitar que Google caduque la sesión cada 7 días con credenciales personales de Google Cloud, el proyecto debe estar en estado «En producción» (o volver a autorizar en **Archivo > Cuenta**).
 
 ## Licencia
 
