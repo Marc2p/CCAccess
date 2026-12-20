@@ -25,6 +25,8 @@ from ccaccess.recurrence import (
     style_of,
 )
 
+ALL_CALENDARS = object()
+
 DATE_FMT = "%d/%m/%Y"
 TIME_FMT = "%H:%M"
 REPEAT_CHOICES = [
@@ -46,6 +48,7 @@ class EventDialog(QDialog):
         event: Event | None = None,
         calendars: list[Calendar] | None = None,
         scope: str = "",
+        current_calendar: Calendar | None = None,
     ):
         """`scope` solo importa en eventos repetidos: «this», «following» o «series»."""
         super().__init__(parent)
@@ -61,11 +64,17 @@ class EventDialog(QDialog):
 
         self.title = QLineEdit(event.summary)
         self.cal = QComboBox()
+        if not self._editing and len(self._calendars) > 1:
+            self.cal.addItem("Todos los calendarios", ALL_CALENDARS)
         for c in self._calendars:
             self.cal.addItem(c.name, c)
         if self._editing:
             self.cal.setEnabled(False)
             idx = self.cal.findText(event.calendar)
+            if idx >= 0:
+                self.cal.setCurrentIndex(idx)
+        elif current_calendar is not None:
+            idx = self.cal.findText(current_calendar.name)
             if idx >= 0:
                 self.cal.setCurrentIndex(idx)
 

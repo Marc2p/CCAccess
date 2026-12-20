@@ -1,6 +1,7 @@
 from dataclasses import replace
 
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -16,6 +17,8 @@ from PySide6.QtWidgets import (
 from ccaccess.carddav import Contact
 from ccaccess.vcard_form import ContactForm, date_from_text, form_from_vcard, split_typed
 
+ALL_BOOKS = object()
+
 
 def _lines(text: str) -> list[str]:
     return [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -24,9 +27,16 @@ def _lines(text: str) -> list[str]:
 class ContactDialog(QDialog):
     """Editor con todos los campos del contacto, repartidos en pestañas."""
 
-    def __init__(self, parent=None, contact: Contact | None = None):
+    def __init__(
+        self,
+        parent=None,
+        contact: Contact | None = None,
+        books: list[tuple[str, object]] | None = None,
+        current_book: object = None,
+    ):
         super().__init__(parent)
         self._base = contact or Contact("", "", "")
+        self.book: QComboBox | None = None
         try:
             self._orig = form_from_vcard(self._base.raw)
         except Exception:
@@ -72,18 +82,29 @@ class ContactDialog(QDialog):
         self.note.setTabChangesFocus(True)
 
         tabs = QTabWidget()
-        tabs.addTab(
-            self._page(
-                ("&Nombre completo:", self.fullname),
-                ("Pre&fijo (Dr., Sra.…):", self.prefix),
-                ("N&ombre de pila:", self.given),
-                ("&Segundo nombre:", self.additional),
-                ("&Apellidos:", self.family),
-                ("S&ufijo (Jr.…):", self.suffix),
-                ("A&podo:", self.nickname),
-            ),
-            "&Nombre",
-        )
+        name_rows: list[tuple[str, QWidget]] = []
+        if contact is None and books:
+            self.book = QComboBox()
+            if len(books) > 1:
+                self.book.addItem("Todas las libretas", ALL_BOOKS)
+            for label, data in books:
+                self.book.addItem(label, data)
+            if current_book is not None:
+                for i in range(self.book.count()):
+                    if self.book.itemData(i) is current_book or self.book.itemData(i) == current_book:
+                        self.book.setCurrentIndex(i)
+                        break
+            name_rows.append(("&Libreta:", self.book))
+        name_rows += [
+            ("&Nombre completo:", self.fullname),
+            ("Pre&fijo (Dr., Sra.…):", self.prefix),
+            ("N&ombre de pila:", self.given),
+            ("&Segundo nombre:", self.additional),
+            ("&Apellidos:", self.family),
+            ("S&ufijo (Jr.…):", self.suffix),
+            ("A&podo:", self.nickname),
+        ]
+        tabs.addTab(self._page(*name_rows), "&Nombre")
         tabs.addTab(
             self._page(
                 ("Organi&zación:", self.org),
@@ -183,6 +204,9 @@ class ContactDialog(QDialog):
                         f"La fecha de {label} no es válida. Usa dd/mm/aaaa, por ejemplo 25/12/1990.", 2, widget
                     )
         self.accept()
+
+    def selected_book(self):
+        return self.book.currentData() if self.book is not None else None
 
     def contact(self) -> Contact:
         f = self.form()

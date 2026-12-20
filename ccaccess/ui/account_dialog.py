@@ -12,9 +12,17 @@ from ccaccess.ui.account_store import Account
 
 
 class AccountDialog(QDialog):
-    def __init__(self, parent=None, account: Account | None = None):
+    def __init__(
+        self,
+        parent=None,
+        account: Account | None = None,
+        *,
+        title: str | None = None,
+        ok_label: str = "&Conectar",
+    ):
         super().__init__(parent)
-        self.setWindowTitle("Cuenta del servidor")
+        self._account_id = account.id if account else ""
+        self.setWindowTitle(title or ("Editar cuenta" if account else "Cuenta del servidor"))
         self.setMinimumWidth(480)
 
         intro = QLabel("Datos de tu servidor CardDAV/CalDAV, como Nextcloud, Radicale o iCloud.")
@@ -22,6 +30,10 @@ class AccountDialog(QDialog):
 
         # Sin placeholders: Qt los expone como descripción y NVDA los repetiría.
         # Cada ayuda va una sola vez, como descripción accesible del campo.
+        self.label = QLineEdit(account.label if account else "")
+        self.label.setAccessibleDescription(
+            "Etiqueta corta para distinguir esta cuenta, por ejemplo iCloud o Trabajo"
+        )
         self.url = QLineEdit(account.url if account else "")
         self.url.setAccessibleDescription(
             "Por ejemplo https://ejemplo.com/remote.php/dav. En iCloud, https://contacts.icloud.com"
@@ -42,6 +54,7 @@ class AccountDialog(QDialog):
 
         form = QFormLayout()
         for label, widget in (
+            ("N&ombre (opcional):", self.label),
             ("&URL del servidor:", self.url),
             ("URL de c&alendarios (opcional):", self.caldav_url),
             ("&Usuario:", self.user),
@@ -54,7 +67,7 @@ class AccountDialog(QDialog):
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("&Conectar")
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(ok_label)
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Ca&ncelar")
         buttons.accepted.connect(self._validate)
         buttons.rejected.connect(self.reject)
@@ -65,6 +78,7 @@ class AccountDialog(QDialog):
         layout.addWidget(self.error)
         layout.addWidget(buttons)
 
+        self.setTabOrder(self.label, self.url)
         self.setTabOrder(self.url, self.caldav_url)
         self.setTabOrder(self.caldav_url, self.user)
         self.setTabOrder(self.user, self.password)
@@ -96,4 +110,6 @@ class AccountDialog(QDialog):
             self.user.text().strip(),
             self.password.text(),
             self.caldav_url.text().strip(),
+            self.label.text().strip(),
+            self._account_id,
         )

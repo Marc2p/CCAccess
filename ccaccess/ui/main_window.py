@@ -1,9 +1,12 @@
+from dataclasses import dataclass, replace
+
 from PySide6.QtCore import QObject, QSettings, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QFileDialog,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -20,9 +23,10 @@ from PySide6.QtWidgets import (
 
 from ccaccess.caldav_client import CalDavClient, Calendar, caldav_url_from
 from ccaccess.carddav import AddressBook, CardDavClient, Contact, DavError, describe_vcard
-from ccaccess.ui.calendar_tab import CalendarTab
+from ccaccess.ui.calendar_tab import CalendarSource, CalendarTab
 from ccaccess.ui.account_dialog import AccountDialog
-from ccaccess.ui.contact_dialog import ContactDialog
+from ccaccess.ui.accounts_dialog import AccountsDialog
+from ccaccess.ui.contact_dialog import ALL_BOOKS, ContactDialog
 from ccaccess import exchange
 from ccaccess.textutil import fold
 from ccaccess.ui.dialogs import (
@@ -32,12 +36,29 @@ from ccaccess.ui.dialogs import (
     make_readonly_navigable,
     report_import,
 )
-from ccaccess.ui.account_store import Account, clear_account, load_account, save_account
+from ccaccess.ui.account_store import (
+    Account,
+    account_display_name,
+    clear_accounts,
+    load_accounts,
+    save_accounts,
+)
 from ccaccess.ui.announce import announce
 from ccaccess.ui.manual_dialog import ManualDialog
 from ccaccess import __version__, updater
 
 CONTACT_ROLE = 256  # Qt.UserRole
+BOOK_SOURCE_ROLE = 257  # BookSource propietario del contacto
+
+
+@dataclass
+class BookSource:
+    """Asocia una libreta de direcciones con su cuenta y su cliente."""
+
+    account: Account
+    client: object
+    book: AddressBook
+    display_name: str
 
 
 class Worker(QObject):
@@ -66,10 +87,12 @@ class MainWindow(QMainWindow):
         self._invoke.connect(self._do_invoke)
         self.setWindowTitle("CCAccess")
         self.resize(900, 600)
+        self.accounts: list[Account] = []
         self.account: Account | None = None
         self.client: CardDavClient | None = None
-        self.books: list[AddressBook] = []
+        self.books: list[BookSource] = []
         self.contacts: list[Contact] = []
+        self._contact_sources: dict[int, BookSource] = {}
         self._jobs: list[tuple[QThread, Worker]] = []
 
         self.book_combo = QComboBox()
@@ -136,9 +159,9 @@ class MainWindow(QMainWindow):
 
     def _build_menu(self) -> None:
         m = self.menuBar().addMenu("&Archivo")
-        acc = QAction("&Cuenta…", self)
+        acc = QAction("&Cuentas…", self)
         acc.setShortcut(QKeySequence("Ctrl+Shift+A"))
-        acc.triggered.connect(self.edit_account)
+        acc.triggered.connect(self.edit_accounts)
         wipe = QAction("&Borrar datos guardados…", self)
         wipe.triggered.connect(self.wipe_data)
         ref = QAction("&Actualizar", self)
@@ -305,82 +328,153 @@ class MainWindow(QMainWindow):
         """Como _run pero sin avisar si falla (comprobación automática al arrancar)."""
         self._start_job(fn, on_done, None)
 
-    # --- cuenta -----------------------------------------------------------
+    # --- cuentas ----------------------------------------------------------
+    def _clear_views(self) -> None:
+        self.client = None
+        self.books = []
+        self.contacts = []
+        self._contact_sources = {}
+        self.book_combo.blockSignals(True)
+        self.book_combo.clear()
+        self.book_combo.blockSignals(False)
+        self.list.clear()
+        self.detail.clear()
+        self.calendar_tab.clear_all()
+
+    def _make_clients(self, acc: Account) -> tuple[CardDavClient, CalDavClient]:
+        return (
+            CardDavClient(acc.url, acc.username, acc.password),
+            CalDavClient(acc.caldav_url or caldav_url_from(acc.url), acc.username, acc.password),
+        )
+
     def start(self) -> None:
         if updater.is_frozen():
             QTimer.singleShot(3000, self.check_updates)
-        self.account = load_account()
-        if self.account and self.account.password:
-            self.connect_account()
+        self.accounts = [a for a in load_accounts() if a.password]
+        self.account = self.accounts[0] if self.accounts else None
+        if self.accounts:
+            self.connect_accounts()
         else:
-            self.edit_account()
+            # En el primer arranque abrir directamente el formulario de añadir cuenta.
+            dlg = AccountDialog(self)
+            if dlg.exec():
+                self.accounts = save_accounts([dlg.account()])
+                self.account = self.accounts[0] if self.accounts else None
+                self.connect_accounts()
 
-    def edit_account(self) -> None:
-        dlg = AccountDialog(self, self.account)
+    def edit_accounts(self) -> None:
+        dlg = AccountsDialog(self, self.accounts)
         if dlg.exec():
-            self.account = dlg.account()
-            save_account(self.account)
-            self.connect_account()
+            self.accounts = save_accounts(dlg.accounts())
+            self.account = self.accounts[0] if self.accounts else None
+            if self.accounts:
+                self.connect_accounts()
+            else:
+                self._clear_views()
+                self.say("No hay cuentas configuradas.")
+
+    edit_account = edit_accounts
 
     def wipe_data(self) -> None:
         if not confirm(
             self,
             "Borrar datos guardados",
-            "Se borrarán del disco la URL, el usuario y la contraseña guardados. "
-            "Tus contactos y eventos en el servidor no se tocan. ¿Continuar?",
+            "Se borrarán del disco todas las cuentas y contraseñas guardadas. "
+            "Tus contactos y eventos en los servidores no se tocan. ¿Continuar?",
             "&Borrar",
         ):
             return
-        clear_account()
+        clear_accounts()
+        self.accounts = []
         self.account = None
-        self.client = None
-        self.books = []
-        self.contacts = []
-        self.book_combo.clear()
-        self.list.clear()
-        self.detail.clear()
-        ct = self.calendar_tab
-        ct.client, ct.calendars, ct.events = None, [], []
-        ct.reset_reminders()
-        ct.cal_combo.clear()
-        ct.tree.clear()
-        ct.detail.clear()
+        self._clear_views()
         self.say("Datos guardados borrados.")
         QMessageBox.information(self, "CCAccess", "Datos guardados borrados.")
 
-    def connect_account(self) -> None:
-        if not self.account:
-            return self.edit_account()
-        a = self.account
-        client = CardDavClient(a.url, a.username, a.password)
-        self.client = client
-        self.say("Conectando con el servidor…")
-        self.detail.setPlainText("Conectando con el servidor…")
-        self._run(client.discover_addressbooks, self._on_books)
+    def connect_accounts(self) -> None:
+        accounts = list(self.accounts)
+        if not accounts and self.account:
+            accounts = [self.account]
+        if not accounts:
+            return self.edit_accounts()
+        multi = len(accounts) > 1
+        pairs = [(acc, *self._make_clients(acc)) for acc in accounts]
+        self.client = pairs[0][1]
+        self.say("Conectando con los servidores…" if multi else "Conectando con el servidor…")
+        self.detail.setPlainText("Conectando con los servidores…" if multi else "Conectando con el servidor…")
 
-        cal_client = CalDavClient(a.caldav_url or caldav_url_from(a.url), a.username, a.password)
+        def discover_all_books() -> tuple[list[BookSource], list[str]]:
+            sources: list[BookSource] = []
+            errors: list[str] = []
+            for acc, card_client, _cal_client in pairs:
+                acc_name = account_display_name(acc)
+                try:
+                    found = card_client.discover_addressbooks()
+                except DavError as e:
+                    if not multi:
+                        raise
+                    errors.append(f"{acc_name}: {e}")
+                    continue
+                for b in found:
+                    dname = f"{b.name} ({acc_name})" if multi else b.name
+                    sources.append(BookSource(acc, card_client, b, dname))
+            if errors and not sources:
+                raise DavError("; ".join(errors))
+            return sources, errors
+
+        self._run(discover_all_books, self._on_books_result)
+
+        def discover_all_calendars() -> tuple[list[CalendarSource], list[str]]:
+            cal_sources: list[CalendarSource] = []
+            errors: list[str] = []
+            for acc, _card_client, cal_client in pairs:
+                acc_name = account_display_name(acc)
+                try:
+                    found = cal_client.discover_calendars()
+                except DavError as e:
+                    errors.append(f"{acc_name}: {e}" if multi else str(e))
+                    continue
+                for c in found:
+                    cal = replace(c, name=f"{c.name} ({acc_name})") if multi else c
+                    cal_sources.append(CalendarSource(cal_client, cal))
+            return cal_sources, errors
+
         # Un fallo del calendario no debe tapar los contactos (ni al revés): va a la barra de estado.
         self._start_job(
-            cal_client.discover_calendars,
-            lambda cals: self._on_calendars(cal_client, cals),
-            lambda msg: self.say(f"Calendarios: {msg} Si usas iCloud u otro proveedor con otra dirección "
-                                 "para calendarios, indícala en Cuenta."),
+            discover_all_calendars,
+            self._on_calendars_result,
+            lambda msg: self.say(f"Calendarios: {msg}"),
         )
 
-    def _on_calendars(self, client: CalDavClient, cals: list[Calendar]) -> None:
-        if not cals:
-            self.say("No se encontraron calendarios en esta cuenta.")
-            return
-        self.calendar_tab.set_calendars(client, cals)
+    connect_account = connect_accounts
 
-    def _on_books(self, books: list[AddressBook]) -> None:
-        self.books = books
+    def _on_calendars_result(self, payload: tuple[list[CalendarSource], list[str]]) -> None:
+        cal_sources, errors = payload
+        if cal_sources:
+            self.calendar_tab.set_calendar_sources(cal_sources)
+        else:
+            self.calendar_tab.clear_all()
+        if errors:
+            hint = (
+                " Si usas iCloud u otro proveedor con otra dirección para calendarios, indícala en Cuentas."
+                if len(self.accounts) <= 1
+                else ""
+            )
+            self.say(f"Calendarios: {'; '.join(errors)}{hint}")
+        elif not cal_sources:
+            self.say("No se encontraron calendarios.")
+
+    def _on_books_result(self, payload: tuple[list[BookSource], list[str]]) -> None:
+        sources, errors = payload
+        self.books = sources
         self.book_combo.blockSignals(True)
         self.book_combo.clear()
-        for b in books:
-            self.book_combo.addItem(b.name, b.url)
+        if len(sources) > 1:
+            self.book_combo.addItem("Todas las libretas", None)
+        for s in sources:
+            self.book_combo.addItem(s.display_name, s)
         self.book_combo.blockSignals(False)
-        if not books:
+        if not sources:
             self.say("No se encontraron libretas de direcciones.")
             QMessageBox.information(
                 self,
@@ -389,7 +483,10 @@ class MainWindow(QMainWindow):
                 "Prueba con otra URL, por ejemplo https://dav.mailbox.org/carddav/",
             )
             return
-        self.say(f"{len(books)} libretas encontradas.")
+        if errors:
+            self.say(f"{len(sources)} libretas encontradas. Error en: {'; '.join(errors)}")
+        else:
+            self.say(f"{len(sources)} libreta{'s' if len(sources) != 1 else ''} encontrada{'s' if len(sources) != 1 else ''}.")
         self._load_contacts()
 
     # --- CRUD ---------------------------------------------------------------
@@ -402,22 +499,86 @@ class MainWindow(QMainWindow):
     def delete_item(self) -> None:
         (self.delete_contact if self.tabs.currentIndex() == 0 else self.calendar_tab.delete_event)()
 
-    def _current_contact(self) -> Contact | None:
+    def _current_contact_with_source(self) -> tuple[Contact | None, BookSource | None]:
         item = self.list.currentItem()
         if item is None:
             QMessageBox.information(self, "CCAccess", "Selecciona primero un contacto.")
-            return None
-        return item.data(CONTACT_ROLE)
+            return None, None
+        c: Contact = item.data(CONTACT_ROLE)
+        src = item.data(BOOK_SOURCE_ROLE) or self._contact_sources.get(id(c))
+        return c, src
 
-    def _write_contact(self, fn, done_msg: str) -> None:
-        def finished(_result) -> None:
-            self.say(done_msg)
+    def _write_contact(self, fn, done_msg) -> None:
+        def finished(result) -> None:
+            msg = done_msg(result) if callable(done_msg) else done_msg
+            self.say(msg)
             self._load_contacts()
 
         self.say("Guardando…")
         self._run(fn, finished)
 
+    def _selected_book_source(self) -> BookSource | None:
+        data = self.book_combo.currentData()
+        return data if isinstance(data, BookSource) else None
+
+    def _pick_book(self, title: str) -> BookSource | None:
+        selected = self._selected_book_source()
+        if selected is not None:
+            return selected
+        if len(self.books) == 1:
+            return self.books[0]
+        if not self.books:
+            return None
+        names = [s.display_name for s in self.books]
+        name, ok = QInputDialog.getItem(self, title, "&Libreta de destino:", names, 0, False)
+        return self.books[names.index(name)] if ok else None
+
     def new_contact(self) -> None:
+        if self.books:
+            dlg = ContactDialog(
+                self,
+                books=[(s.display_name, s) for s in self.books],
+                current_book=self._selected_book_source(),
+            )
+            if not dlg.exec():
+                return
+            c = dlg.contact()
+            target = dlg.selected_book()
+            if target is ALL_BOOKS:
+                targets = list(self.books)
+
+                def save_all() -> tuple[int, list[str]]:
+                    ok = 0
+                    errors: list[str] = []
+                    for s in targets:
+                        try:
+                            s.client.save_contact(s.book.url, replace(c))
+                            ok += 1
+                        except DavError as e:
+                            errors.append(f"{s.display_name}: {e}")
+                    if errors and ok == 0:
+                        raise DavError("; ".join(errors))
+                    return ok, errors
+
+                def msg_all(res: tuple[int, list[str]]) -> str:
+                    ok, errors = res
+                    base = f"Contacto {c.name} creado en {ok} libreta{'s' if ok != 1 else ''}."
+                    if errors:
+                        text = f"{base} Falló en: {'; '.join(errors)}"
+                        QMessageBox.warning(self, "Guardado parcial", text)
+                        return text
+                    return base
+
+                self._write_contact(save_all, msg_all)
+                return
+
+            if isinstance(target, BookSource):
+                self._write_contact(
+                    lambda: target.client.save_contact(target.book.url, c),
+                    f"Contacto {c.name} creado.",
+                )
+            return
+
         client, book = self.client, self.book_combo.currentData()
         if client is None or not book:
             QMessageBox.information(self, "CCAccess", "Conecta primero con una libreta de direcciones.")
@@ -428,19 +589,24 @@ class MainWindow(QMainWindow):
             self._write_contact(lambda: client.save_contact(book, c), f"Contacto {c.name} creado.")
 
     def edit_contact(self) -> None:
-        client, book = self.client, self.book_combo.currentData()
-        current = self._current_contact()
-        if client is None or current is None:
+        current, src = self._current_contact_with_source()
+        if current is None:
+            return
+        client = src.client if src is not None else self.client
+        book_url = src.book.url if src is not None else self.book_combo.currentData()
+        if client is None:
             return
         dlg = ContactDialog(self, current)
         if dlg.exec():
             c = dlg.contact()
-            self._write_contact(lambda: client.save_contact(book, c), f"Contacto {c.name} guardado.")
+            self._write_contact(lambda: client.save_contact(book_url, c), f"Contacto {c.name} guardado.")
 
     def delete_contact(self) -> None:
-        client = self.client
-        current = self._current_contact()
-        if client is None or current is None:
+        current, src = self._current_contact_with_source()
+        if current is None:
+            return
+        client = src.client if src is not None else self.client
+        if client is None:
             return
         if confirm(self, "Eliminar contacto", f"¿Eliminar a {current.name} del servidor? No se puede deshacer.", "&Eliminar"):
             self._write_contact(lambda: client.delete_contact(current), f"Contacto {current.name} eliminado.")
@@ -453,10 +619,17 @@ class MainWindow(QMainWindow):
         (self.export_contacts if self.tabs.currentIndex() == 0 else self.calendar_tab.export_events)()
 
     def import_contacts(self) -> None:
-        client, book = self.client, self.book_combo.currentData()
-        if client is None or not book:
-            QMessageBox.information(self, "CCAccess", "Conecta primero con una libreta de direcciones.")
-            return
+        if self.books:
+            src = self._pick_book("Importar contactos")
+            if src is None:
+                return
+            client, book, book_name = src.client, src.book.url, src.display_name
+        else:
+            client, book = self.client, self.book_combo.currentData()
+            book_name = self.book_combo.currentText()
+            if client is None or not book:
+                QMessageBox.information(self, "CCAccess", "Conecta primero con una libreta de direcciones.")
+                return
         path, _ = QFileDialog.getOpenFileName(
             self, "Importar contactos", "", "Contactos vCard (*.vcf);;Todos los archivos (*)"
         )
@@ -473,7 +646,7 @@ class MainWindow(QMainWindow):
         if not confirm(
             self,
             "Importar contactos",
-            f"Se van a añadir {len(items)} contactos a la libreta {self.book_combo.currentText()}. "
+            f"Se van a añadir {len(items)} contactos a la libreta {book_name}. "
             "Los que ya existan se omitirán. ¿Continuar?",
             "&Importar",
         ):
@@ -493,12 +666,16 @@ class MainWindow(QMainWindow):
         item = self.list.currentItem()
         current = item.data(CONTACT_ROLE) if item else None
         contacts = self.contacts
+        showing_all = self.book_combo.currentData() is None and len(self.books) > 1
         if current is not None:
             choice = ask_choice(
                 self,
                 "Exportar contactos",
                 "¿Qué quieres exportar?",
-                [("&Contacto seleccionado", "one"), ("&Toda la libreta", "all")],
+                [
+                    ("&Contacto seleccionado", "one"),
+                    ("&Todas las libretas" if showing_all else "&Toda la libreta", "all"),
+                ],
             )
             if choice is None:
                 return
@@ -518,28 +695,74 @@ class MainWindow(QMainWindow):
 
     # --- contactos --------------------------------------------------------
     def _load_contacts(self) -> None:
-        client = self.client
-        if client is None or self.book_combo.currentIndex() < 0:
+        if self.book_combo.currentIndex() < 0:
             return
-        url = self.book_combo.currentData()
-        self.say("Cargando contactos…")
-        self._run(lambda: client.fetch_contacts(url), self._on_contacts)
+        data = self.book_combo.currentData()
+        if data is None and self.books:
+            targets = list(self.books)
+        elif isinstance(data, BookSource):
+            targets = [data]
+        elif isinstance(data, str) and data and self.client is not None:
+            client = self.client
+            self.say("Cargando contactos…")
+            self._run(lambda: client.fetch_contacts(data), self._on_contacts)
+            return
+        else:
+            return
 
-    def _on_contacts(self, contacts: list[Contact]) -> None:
+        self.say("Cargando contactos…")
+
+        def work() -> tuple[list[Contact], dict[int, BookSource], list[str]]:
+            contacts: list[Contact] = []
+            sources: dict[int, BookSource] = {}
+            errors: list[str] = []
+            for s in targets:
+                try:
+                    fetched = s.client.fetch_contacts(s.book.url)
+                except DavError as e:
+                    if len(targets) == 1:
+                        raise
+                    errors.append(f"{s.display_name}: {e}")
+                    continue
+                for c in fetched:
+                    sources[id(c)] = s
+                contacts += fetched
+            if errors and not contacts and len(errors) == len(targets):
+                raise DavError("; ".join(errors))
+            contacts.sort(key=lambda c: c.name.casefold())
+            return contacts, sources, errors
+
+        self._run(work, self._on_contacts)
+
+    def _on_contacts(self, payload) -> None:
+        if isinstance(payload, tuple):
+            contacts, sources, errors = payload
+        else:
+            contacts, sources, errors = payload, {}, []
         self.contacts = contacts
+        self._contact_sources = sources
         self._refresh_list()
-        self.say(f"{len(contacts)} contactos cargados." if contacts else "Esta libreta no tiene contactos.")
+        msg = f"{len(contacts)} contactos cargados." if contacts else "Esta libreta no tiene contactos."
+        if errors:
+            msg += f" Error al cargar: {'; '.join(errors)}"
+        self.say(msg)
         if self.list.count():
             self.list.setFocus()
 
     def _refresh_list(self) -> None:
         q = fold(self.search.text().strip())
+        showing_all = self.book_combo.currentData() is None and len(self.books) > 1
         self.list.clear()
         for c in self.contacts:
-            hay = fold(" ".join([c.name, c.org, *c.emails, *c.phones]))
+            src = self._contact_sources.get(id(c))
+            extra = src.display_name if (showing_all and src is not None) else ""
+            hay = fold(" ".join([c.name, c.org, *c.emails, *c.phones, extra]))
             if q in hay:
-                item = QListWidgetItem(c.name)
+                label = f"{c.name} ({src.display_name})" if (showing_all and src is not None) else c.name
+                item = QListWidgetItem(label)
                 item.setData(CONTACT_ROLE, c)
+                if src is not None:
+                    item.setData(BOOK_SOURCE_ROLE, src)
                 self.list.addItem(item)
         if self.list.count():
             self.list.setCurrentRow(0)
@@ -553,6 +776,7 @@ class MainWindow(QMainWindow):
             self.detail.clear()
             return
         c: Contact = item.data(CONTACT_ROLE)
+        src = item.data(BOOK_SOURCE_ROLE) or self._contact_sources.get(id(c))
         lines = describe_vcard(c.raw) if c.raw else []
         if not lines:
             lines = [f"Nombre: {c.name}"]
@@ -562,4 +786,6 @@ class MainWindow(QMainWindow):
             lines += [f"Correo: {e}" for e in c.emails]
             if c.note:
                 lines.append(f"Nota: {c.note}")
+        if src is not None and (len(self.books) > 1 or len(self.accounts) > 1):
+            lines.append(f"Libreta: {src.display_name}")
         self.detail.setPlainText("\n".join(lines))

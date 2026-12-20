@@ -1,3 +1,4 @@
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 
 from PySide6.QtCore import QLocale, QTimer
@@ -18,15 +19,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ccaccess.caldav_client import CalDavClient, Calendar, Event, alarm_label
+from ccaccess.caldav_client import CalDavClient, Calendar, DavError, Event, alarm_label
 from ccaccess.ui.announce import announce
 from ccaccess.recurrence import describe_rrule
 from ccaccess import exchange
 from ccaccess.textutil import fold
 from ccaccess.ui.dialogs import ask_choice, ask_scope, confirm, report_import
 from ccaccess.reminders import ReminderTracker
-from ccaccess.ui.event_dialog import DATE_FMT, EventDialog
+from ccaccess.ui.event_dialog import ALL_CALENDARS, DATE_FMT, EventDialog
 from ccaccess.ui.reminder_dialog import DISMISS, SHOW, ask_reminder
+
+
+@dataclass
+class CalendarSource:
+    """Asocia un calendario con el cliente de su cuenta."""
+
+    client: object
+    calendar: Calendar
 
 EVENT_ROLE = 256  # Qt.UserRole
 REMINDER_DAYS = 14  # cuántos días por delante se vigilan los avisos
@@ -65,6 +74,9 @@ class CalendarTab(QWidget):
         self._refresh_timer.start(10 * 60_000)
         self.client: CalDavClient | None = None
         self.calendars: list[Calendar] = []
+        self._sources: list[CalendarSource] = []
+        self._source_by_name: dict[str, CalendarSource] = {}
+        self._event_sources: dict[int, CalendarSource] = {}
         self.events: list[Event] = []
 
         self.cal_combo = QComboBox()
@@ -153,35 +165,71 @@ class CalendarTab(QWidget):
         self.setTabOrder(self.btn_del, self.detail)
 
     # --- carga ------------------------------------------------------------
+    def _client_for_cal(self, cal: Calendar):
+        src = self._source_by_name.get(cal.name)
+        return src.client if src is not None else self.client
+
+    def _client_for_event(self, ev: Event):
+        src = self._event_sources.get(id(ev)) or self._source_by_name.get(ev.calendar)
+        return src.client if src is not None else self.client
+
     def set_calendars(self, client: CalDavClient, calendars: list[Calendar]) -> None:
-        self.client = client
-        self.calendars = calendars
+        self.set_calendar_sources([CalendarSource(client, c) for c in calendars])
+
+    def set_calendar_sources(self, sources: list[CalendarSource]) -> None:
+        self._sources = list(sources)
+        self._source_by_name = {s.calendar.name: s for s in sources}
+        self.calendars = [s.calendar for s in sources]
+        self.client = sources[0].client if sources else None
+        self._event_sources = {}
         self.cal_combo.blockSignals(True)
         self.cal_combo.clear()
         self.cal_combo.addItem("Todos los calendarios", None)
-        for c in calendars:
-            self.cal_combo.addItem(c.name, c.url)
+        for s in sources:
+            self.cal_combo.addItem(s.calendar.name, s.calendar)
         self.cal_combo.blockSignals(False)
         self.reload()
         self.refresh_reminders()
+
+    def clear_all(self) -> None:
+        self.client = None
+        self.calendars = []
+        self._sources = []
+        self._source_by_name = {}
+        self._event_sources = {}
+        self.events = []
+        self.reset_reminders()
+        self.cal_combo.clear()
+        self.tree.clear()
+        self.detail.clear()
 
     # --- avisos -----------------------------------------------------------
     def reset_reminders(self) -> None:
         self._alarm_events = []
         self._tracker = ReminderTracker()
 
+    def _active_sources(self) -> list[CalendarSource]:
+        if self._sources:
+            return list(self._sources)
+        if self.client is not None:
+            return [CalendarSource(self.client, c) for c in self.calendars]
+        return []
+
     def refresh_reminders(self) -> None:
         """Descarga en segundo plano los eventos de los próximos días para vigilar sus avisos."""
-        client, cals = self.client, list(self.calendars)
-        if client is None or not cals or not self.reminders_enabled:
+        sources = self._active_sources()
+        if not sources or not self.reminders_enabled:
             return
         start = datetime.combine(datetime.now().date(), time.min).astimezone()
         end = start + timedelta(days=REMINDER_DAYS)
 
         def work() -> list[Event]:
             events: list[Event] = []
-            for c in cals:
-                events += client.fetch_events(c, start, end)
+            for s in sources:
+                try:
+                    events += s.client.fetch_events(s.calendar, start, end)
+                except DavError:
+                    pass
             return events
 
         def done(events: list[Event]) -> None:
@@ -233,31 +281,51 @@ class CalendarTab(QWidget):
         self._say("El evento no está en el periodo mostrado. Amplía el periodo para verlo.")
 
     def reload(self) -> None:
-        client = self.client
-        if client is None or not self.calendars:
+        sources = self._active_sources()
+        if not sources:
             return
         start = datetime.combine(self.base_date or datetime.now().date(), time.min).astimezone()
         end = start + timedelta(days=self.range_combo.currentData())
-        cals = list(self.calendars)
         self._say("Cargando agenda…")
 
-        def work() -> list[Event]:
+        def work() -> tuple[list[Event], dict[int, CalendarSource], list[str]]:
             events: list[Event] = []
-            for c in cals:
-                events += client.fetch_events(c, start, end)
+            ev_sources: dict[int, CalendarSource] = {}
+            errors: list[str] = []
+            for s in sources:
+                try:
+                    fetched = s.client.fetch_events(s.calendar, start, end)
+                except DavError as e:
+                    if len(sources) == 1:
+                        raise
+                    errors.append(f"{s.calendar.name}: {e}")
+                    continue
+                for ev in fetched:
+                    ev_sources[id(ev)] = s
+                events += fetched
+            if errors and not events and len(errors) == len(sources):
+                raise DavError("; ".join(errors))
             events.sort(key=lambda e: (e.start, e.summary.casefold()))
-            return events
+            return events, ev_sources, errors
 
         self._run(work, self._on_events)
 
-    def _on_events(self, events: list[Event]) -> None:
+    def _on_events(self, payload) -> None:
+        if isinstance(payload, tuple):
+            events, ev_sources, errors = payload
+        else:
+            events, ev_sources, errors = payload, {}, []
         self.events = events
+        self._event_sources = ev_sources
         self._refresh_tree()
         if self.base_date:
             last = self.base_date + timedelta(days=self.range_combo.currentData() - 1)
-            self._say(f"{len(events)} eventos del {self.base_date:%d/%m/%Y} al {last:%d/%m/%Y}.")
+            msg = f"{len(events)} eventos del {self.base_date:%d/%m/%Y} al {last:%d/%m/%Y}."
         else:
-            self._say(f"{len(events)} eventos en la agenda.")
+            msg = f"{len(events)} eventos en la agenda."
+        if errors:
+            msg += f" Error al cargar: {'; '.join(errors)}"
+        self._say(msg)
 
     def go_to_date(self) -> None:
         text = self.goto_date.text().strip()
@@ -336,10 +404,18 @@ class CalendarTab(QWidget):
         self.detail.setPlainText("\n".join(lines))
 
     # --- importar y exportar ---------------------------------------------------
+    def _selected_calendar(self) -> Calendar | None:
+        data = self.cal_combo.currentData()
+        if isinstance(data, Calendar):
+            return data
+        if isinstance(data, str) and data:
+            return next((c for c in self.calendars if c.url == data), None)
+        return None
+
     def _pick_calendar(self, title: str) -> Calendar | None:
-        url = self.cal_combo.currentData()
-        if url:
-            return next((c for c in self.calendars if c.url == url), None)
+        selected = self._selected_calendar()
+        if selected is not None:
+            return selected
         if len(self.calendars) == 1:
             return self.calendars[0]
         names = [c.name for c in self.calendars]
@@ -347,12 +423,14 @@ class CalendarTab(QWidget):
         return self.calendars[names.index(name)] if ok else None
 
     def import_events(self) -> None:
-        client = self.client
-        if client is None or not self.calendars:
+        if not self._active_sources():
             QMessageBox.information(self, "CCAccess", "Conecta primero con un calendario.")
             return
         cal = self._pick_calendar("Importar eventos")
         if cal is None:
+            return
+        client = self._client_for_cal(cal)
+        if client is None:
             return
         path, _ = QFileDialog.getOpenFileName(
             self, "Importar eventos", "", "Calendarios iCalendar (*.ics);;Todos los archivos (*)"
@@ -385,14 +463,13 @@ class CalendarTab(QWidget):
         self._run(lambda: exchange.import_events(client, cal, items, ignored), done)
 
     def export_events(self) -> None:
-        client = self.client
-        if client is None or not self.calendars:
+        if not self._active_sources():
             QMessageBox.information(self, "CCAccess", "Conecta primero con un calendario.")
             return
         item = self.tree.currentItem()
         current = item.data(0, EVENT_ROLE) if item else None
-        url = self.cal_combo.currentData()
-        cals = [c for c in self.calendars if c.url == url] if url else list(self.calendars)
+        selected = self._selected_calendar()
+        cals = [selected] if selected is not None else list(self.calendars)
         scope = "all"
         if isinstance(current, Event):
             scope = ask_choice(
@@ -424,7 +501,9 @@ class CalendarTab(QWidget):
                 return write([current.raw])
             raws: list[str] = []
             for c in cals:
-                raws += client.fetch_raw(c)
+                client = self._client_for_cal(c)
+                if client is not None:
+                    raws += client.fetch_raw(c)
             return write(raws)
 
         self._say("Exportando…")
@@ -439,9 +518,10 @@ class CalendarTab(QWidget):
             return None
         return ev
 
-    def _write(self, fn, done_msg: str) -> None:
-        def finished(_result) -> None:
-            self._say(done_msg)
+    def _write(self, fn, done_msg) -> None:
+        def finished(result) -> None:
+            msg = done_msg(result) if callable(done_msg) else done_msg
+            self._say(msg)
             self.reload()
             self.refresh_reminders()
 
@@ -449,19 +529,51 @@ class CalendarTab(QWidget):
         self._run(fn, finished)
 
     def new_event(self) -> None:
-        client = self.client
-        if client is None or not self.calendars:
+        if not self._active_sources():
             QMessageBox.information(self, "CCAccess", "Conecta primero con un calendario.")
             return
-        dlg = EventDialog(self, None, self.calendars)
+        dlg = EventDialog(self, None, self.calendars, current_calendar=self._selected_calendar())
         if dlg.exec():
-            ev, cal = dlg.result_event(), dlg.calendar()
-            self._write(lambda: client.save_event(cal, ev), f"Evento {ev.summary} creado.")
+            ev, target = dlg.result_event(), dlg.calendar()
+            if target is ALL_CALENDARS:
+                sources = self._active_sources()
+
+                def save_all() -> tuple[int, list[str]]:
+                    ok = 0
+                    errors: list[str] = []
+                    for s in sources:
+                        try:
+                            s.client.save_event(s.calendar, replace(ev, calendar=s.calendar.name))
+                            ok += 1
+                        except DavError as e:
+                            errors.append(f"{s.calendar.name}: {e}")
+                    if errors and ok == 0:
+                        raise DavError("; ".join(errors))
+                    return ok, errors
+
+                def msg_all(res: tuple[int, list[str]]) -> str:
+                    ok, errors = res
+                    base = f"Evento {ev.summary} creado en {ok} calendario{'s' if ok != 1 else ''}."
+                    if errors:
+                        text = f"{base} Falló en: {'; '.join(errors)}"
+                        QMessageBox.warning(self, "Guardado parcial", text)
+                        return text
+                    return base
+
+                self._write(save_all, msg_all)
+                return
+
+            client = self._client_for_cal(target) if target is not None else self.client
+            if client is None or target is None:
+                return
+            self._write(lambda: client.save_event(target, ev), f"Evento {ev.summary} creado.")
 
     def edit_event(self) -> None:
-        client = self.client
         current = self._current_event()
-        if client is None or current is None:
+        if current is None:
+            return
+        client = self._client_for_event(current)
+        if client is None:
             return
         scope = ""
         if current.recurring:
@@ -476,9 +588,11 @@ class CalendarTab(QWidget):
             self._write(lambda: client.save_event(None, ev), f"Evento {ev.summary} guardado.")
 
     def delete_event(self) -> None:
-        client = self.client
         current = self._current_event()
-        if client is None or current is None:
+        if current is None:
+            return
+        client = self._client_for_event(current)
+        if client is None:
             return
         scope = ""
         if current.recurring:
