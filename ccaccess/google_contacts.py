@@ -638,11 +638,10 @@ class GoogleContactsClient:
         return res_list
 
     def discover_addressbooks(self) -> list[AddressBook]:
-        groups = self._load_groups()
-        books = [AddressBook(ALL_BOOK_URL, "Contactos de Google")]
-        for res, name in groups:
-            books.append(AddressBook(res, name))
-        return books
+        # Las etiquetas de Google son categorías sobre los mismos contactos, no libretas
+        # independientes; cargar los grupos aquí permite mostrarlas y editarlas en Categorías.
+        self._load_groups()
+        return [AddressBook(ALL_BOOK_URL, "Contactos de Google")]
 
     def fetch_contacts(self, book_url: str) -> list[Contact]:
         if not self._group_names:

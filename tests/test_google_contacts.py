@@ -133,13 +133,12 @@ def test_discover_addressbooks_and_filter_by_group():
 
     client = GoogleContactsClient(_FakeAuth(handler))
     books = client.discover_addressbooks()
-    assert [(b.url, b.name) for b in books] == [(ALL_BOOK_URL, "Contactos de Google"), ("contactGroups/g1", "Trabajo")]
+    # Google tiene una sola libreta real; las etiquetas se resuelven como Categorías sin duplicar libretas.
+    assert [(b.url, b.name) for b in books] == [(ALL_BOOK_URL, "Contactos de Google")]
 
     all_c = client.fetch_contacts(ALL_BOOK_URL)
     assert [c.name for c in all_c] == ["Dra. Ana María Pérez Jr.", "Luis Gómez"]
-
-    work_c = client.fetch_contacts("contactGroups/g1")
-    assert [c.name for c in work_c] == ["Dra. Ana María Pérez Jr."]
+    assert "Categorías: Trabajo" in describe_vcard(all_c[0].raw)
 
 
 def test_update_contact_only_touches_changed_fields_and_preserves_other_events():
