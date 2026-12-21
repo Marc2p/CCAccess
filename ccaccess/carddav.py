@@ -101,11 +101,16 @@ def build_vcard(contact: Contact, uid: str) -> str:
 
 
 def parse_vcard(href: str, text: str, etag: str = "") -> Contact | None:
-    """Convierte un vCard en Contact. Devuelve None si no se puede leer."""
+    """Convierte un vCard en Contact. Devuelve None si no se puede leer o es un grupo/lista."""
     try:
         card = vobject.readOne(text)
     except Exception:
         return None
+    # Listas/grupos de contactos (RFC 6350 KIND:group y extensión Apple/iCloud): no son contactos.
+    for key in ("kind", "x-addressbookserver-kind"):
+        for comp in card.contents.get(key, []):
+            if str(comp.value or "").strip().lower() == "group":
+                return None
     fn = getattr(card, "fn", None)
     name = fn.value.strip() if fn and fn.value else ""
     emails = [c.value for c in card.contents.get("email", []) if c.value]

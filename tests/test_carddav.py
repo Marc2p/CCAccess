@@ -124,3 +124,18 @@ def test_describe_vcard_hides_icloud_internal_and_base64_blobs_but_keeps_raw():
     assert "X-ADDRESSING-GRAMMAR" in saved
     assert "VND-63-SENSITIVE-CONTENT-CONFIG" in saved
     assert "X-IMAGEHASH" in saved
+
+
+def test_parse_vcard_ignores_carddav_groups_but_keeps_organizations():
+    apple_group = (
+        "BEGIN:VCARD\nVERSION:3.0\nUID:g1\nFN:Familia\n"
+        "X-ADDRESSBOOKSERVER-KIND:group\n"
+        "X-ADDRESSBOOKSERVER-MEMBER:urn:uuid:5951F291-B06A-4869-8F3E-5F58D844F1C2\n"
+        "END:VCARD\n"
+    )
+    rfc_group = "BEGIN:VCARD\nVERSION:4.0\nUID:g2\nFN:Amigos\nKIND:group\nEND:VCARD\n"
+    org_contact = "BEGIN:VCARD\nVERSION:4.0\nUID:o1\nFN:Acme S.L.\nKIND:org\nEND:VCARD\n"
+    assert parse_vcard("/g1.vcf", apple_group) is None
+    assert parse_vcard("/g2.vcf", rfc_group) is None
+    org = parse_vcard("/o1.vcf", org_contact)
+    assert org is not None and org.name == "Acme S.L."
