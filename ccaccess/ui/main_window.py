@@ -70,6 +70,8 @@ class MainWindow(QMainWindow):
         self.client: CardDavClient | None = None
         self.books: list[AddressBook] = []
         self.contacts: list[Contact] = []
+        self._contacts_req_id = 0
+        self._focus_list_next = False
         self._jobs: list[tuple[QThread, Worker]] = []
 
         self.book_combo = QComboBox()
@@ -390,6 +392,7 @@ class MainWindow(QMainWindow):
             )
             return
         self.say(f"{len(books)} libretas encontradas.")
+        self._focus_list_next = True
         self._load_contacts()
 
     # --- CRUD ---------------------------------------------------------------
@@ -412,6 +415,7 @@ class MainWindow(QMainWindow):
     def _write_contact(self, fn, done_msg: str) -> None:
         def finished(_result) -> None:
             self.say(done_msg)
+            self._focus_list_next = True
             self._load_contacts()
 
         self.say("Guardando…")
@@ -482,6 +486,7 @@ class MainWindow(QMainWindow):
 
         def done(result) -> None:
             report_import(self, self.say, result, "contacto", "contactos")
+            self._focus_list_next = True
             self._load_contacts()
 
         self._run(lambda: exchange.import_contacts(client, book, items, bad), done)
@@ -520,16 +525,34 @@ class MainWindow(QMainWindow):
     def _load_contacts(self) -> None:
         client = self.client
         if client is None or self.book_combo.currentIndex() < 0:
+            self._focus_list_next = False
             return
         url = self.book_combo.currentData()
+        focus_list = self._focus_list_next
+        self._focus_list_next = False
+        self._contacts_req_id += 1
+        req_id = self._contacts_req_id
         self.say("Cargando contactos…")
-        self._run(lambda: client.fetch_contacts(url), self._on_contacts)
+        self._run(
+            lambda: client.fetch_contacts(url),
+            lambda contacts: self._on_contacts(contacts, req_id=req_id, focus_list=focus_list),
+        )
 
-    def _on_contacts(self, contacts: list[Contact]) -> None:
+    def _on_contacts(
+        self, contacts: list[Contact], *, req_id: int | None = None, focus_list: bool = False
+    ) -> None:
+        if req_id is not None and req_id != self._contacts_req_id:
+            return  # respuesta de una libreta anterior ya reemplazada
         self.contacts = contacts
         self._refresh_list()
         self.say(f"{len(contacts)} contactos cargados." if contacts else "Esta libreta no tiene contactos.")
-        if self.list.count():
+        # No robar el foco al desplegable de libretas, al buscador ni a la pestaña de calendario.
+        if (
+            focus_list
+            and self.list.count()
+            and self.tabs.currentIndex() == 0
+            and self.focusWidget() not in (self.book_combo, self.search)
+        ):
             self.list.setFocus()
 
     def _refresh_list(self) -> None:
