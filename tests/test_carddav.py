@@ -80,3 +80,47 @@ def test_describe_vcard_shows_everything():
     assert "Custom: hola" in lines
     assert "Foto: sí" in lines
     assert not any("UID" in l or "VERSION" in l for l in lines)
+
+
+def test_describe_vcard_hides_icloud_internal_and_base64_blobs_but_keeps_raw():
+    from ccaccess.carddav import build_vcard, describe_vcard
+
+    raw = (
+        "BEGIN:VCARD\nVERSION:3.0\nUID:ic1\nFN:Ana iCloud\n"
+        "X-ADDRESSING-GRAMMAR:S/B1wmASTSwywPIjWksd8/eo6waWUqwHKMlI2aI48kDMtN3eR5zHo8ObPmsOmu7XXd5=\n"
+        "item1.EMAIL;TYPE=INTERNET:ana@gmail.com\n"
+        "item1.X-ABLABEL:Gmail\n"
+        "item2.URL:https://ana.example/perfil\n"
+        "item2.X-ABLABEL:_$!<HomePage>!$_\n"
+        "TEL;TYPE=CELL:+34 600 000 000\n"
+        "VND-63-SENSITIVE-CONTENT-CONFIG:YnBsaXN0MDDUAQIDBAUGBwpYJHZlcnNpb25Z\n"
+        "X-VND-63-SENSITIVE-CONTENT-CONFIG:YnBsaXN0MDDUAQIDBAUGBwpYJHZlcnNpb25Z\n"
+        "X-SHARED-PHOTO-DISPLAY-PREF:AUTOUPDATE\n"
+        "X-IMAGETYPE:PHOTO\n"
+        "X-IMAGEHASH:Vn9mtCVgnlqujNTXvCkKeg==\n"
+        "X-UNKNOWN-BLOB:Q2FtcG8gYmluYXJpbyBkZSBwcnVlYmEgY29uIG11Y2hvcyBjYXJhY3RlcmVzIDEyMzQ1Njc4OTA=\n"
+        "X-CUSTOM:Valor legible\n"
+        "PHOTO;ENCODING=b:AAAA\n"
+        "END:VCARD\n"
+    )
+    lines = describe_vcard(raw)
+    joined = "\n".join(lines)
+    assert "Nombre: Ana iCloud" in lines
+    assert "Correo (internet, Gmail): ana@gmail.com" in lines
+    assert "Web (HomePage): https://ana.example/perfil" in lines
+    assert "Custom: Valor legible" in lines
+    assert "Foto: sí" in lines
+    # Ningún campo técnico ni blob base64 debe aparecer en los detalles
+    for noise in (
+        "Addressing grammar", "Ablabel", "Vnd-63", "Vnd 63", "Shared photo",
+        "Imagetype", "Imagehash", "Unknown blob", "YnBsaXN0", "S/B1wm",
+    ):
+        assert noise not in joined
+
+    # Al guardar, el vCard conserva intactos los metadatos de iCloud
+    c = parse_vcard("/ic1.vcf", raw)
+    c.note = "Editado"
+    saved = build_vcard(c, "ic1")
+    assert "X-ADDRESSING-GRAMMAR" in saved
+    assert "VND-63-SENSITIVE-CONTENT-CONFIG" in saved
+    assert "X-IMAGEHASH" in saved

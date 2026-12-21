@@ -1,6 +1,7 @@
 """Cliente CardDAV mínimo, sin dependencias de Qt."""
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlsplit
@@ -327,7 +328,36 @@ _LABELS = {
     "NOTE": "Nota", "CATEGORIES": "Categorías", "IMPP": "Mensajería", "GENDER": "Género",
     "TZ": "Zona horaria", "GEO": "Ubicación", "RELATED": "Relación", "LANG": "Idioma",
 }
-_SKIP = {"VERSION", "PRODID", "UID", "REV", "PHOTO", "LOGO", "SOUND", "KEY", "BEGIN", "END"}
+_SKIP = {
+    "VERSION", "PRODID", "UID", "REV", "PHOTO", "LOGO", "SOUND", "KEY", "BEGIN", "END",
+    # Metadatos internos de Apple/iCloud y otros clientes DAV (se conservan en raw al guardar).
+    "X-ADDRESSING-GRAMMAR", "X-SHARED-PHOTO-DISPLAY-PREF", "X-IMAGETYPE", "X-IMAGEHASH",
+    "X-ABLABEL", "X-ABADR", "X-ABUID", "X-ABSHOWAS", "X-ABPHOTO",
+    "X-ADDRESSBOOKSERVER-KIND", "X-ADDRESSBOOKSERVER-MEMBER",
+    "X-MOZILLA-HTML", "X-MS-OL-DEFAULT-POSTAL-ADDRESS", "X-MS-CARDPICTURE",
+}
+_SKIP_PREFIXES = ("X-VND-", "VND-", "X-APPLE-")
+_BASE64_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
+
+
+def _looks_binary_blob(value: str) -> bool:
+    """Detecta cadenas binarias/base64 largas (p. ej. plists de iOS) sin valor útil para el usuario."""
+    v = value.strip()
+    if len(v) < 24 or any(ch.isspace() for ch in v) or "://" in v:
+        return False
+    if not _BASE64_RE.match(v):
+        return False
+    if v.startswith("YnBsaXN0"):  # NSKeyedArchiver / bplist00 en base64
+        return True
+    has_mix = any(c.isupper() for c in v) and any(c.islower() for c in v) and any(c.isdigit() for c in v)
+    return (v.endswith("=") and has_mix) or (len(v) >= 48 and has_mix)
+
+
+def _clean_ablabel(raw_label: str) -> str:
+    text = str(raw_label or "").strip()
+    if text.startswith("_$!<") and text.endswith(">!$_"):
+        text = text[4:-4].strip()
+    return text
 
 
 def _fmt_value(value) -> str:
@@ -343,25 +373,42 @@ def _fmt_value(value) -> str:
 
 
 def describe_vcard(raw: str) -> list[str]:
-    """Todas las propiedades del vCard como líneas «Etiqueta (tipo): valor» para mostrarlas."""
+    """Todas las propiedades legibles del vCard como líneas «Etiqueta (tipo): valor»."""
     try:
         card = vobject.readOne(raw)
     except Exception:
         return []
+    group_labels: dict[str, str] = {}
+    for prop in card.getChildren():
+        if prop.name.upper() == "X-ABLABEL" and getattr(prop, "group", None):
+            cleaned = _clean_ablabel(_fmt_value(prop.value))
+            if cleaned:
+                group_labels[prop.group.lower()] = cleaned
+
     lines: list[str] = []
     for prop in card.getChildren():
         key = prop.name.upper()
-        if key in _SKIP:
+        if key in _SKIP or key.startswith(_SKIP_PREFIXES):
             if key in ("PHOTO", "LOGO"):
                 lines.append("Foto: sí" if key == "PHOTO" else "Logotipo: sí")
             continue
         if key == "N":
             continue  # redundante con FN
+        enc = {e.upper() for e in prop.params.get("ENCODING", [])}
+        if key not in _LABELS and enc & {"B", "BASE64"}:
+            continue
         value = _fmt_value(prop.value)
         if not value:
             continue
+        if key not in _LABELS and _looks_binary_blob(value):
+            continue
         label = _LABELS.get(key, key[2:].replace("-", " ").capitalize() if key.startswith("X-") else key.capitalize())
         types = [t.lower() for t in prop.params.get("TYPE", []) if t.lower() != "pref"]
+        grp = getattr(prop, "group", None)
+        if grp and grp.lower() in group_labels:
+            glabel = group_labels[grp.lower()]
+            if glabel.lower() not in {t.lower() for t in types}:
+                types.append(glabel)
         if types:
             label += f" ({', '.join(types)})"
         lines.append(f"{label}: {value}")
