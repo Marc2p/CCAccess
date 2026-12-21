@@ -92,3 +92,29 @@ def test_stale_addressbook_response_is_discarded(app):
     done2(fn2())
     done1(fn1())
     assert [win.list.item(i).text() for i in range(win.list.count())] == ["Segundo"]
+
+
+def test_status_bar_is_per_tab_and_survives_clear_and_status_tip(app):
+    from PySide6.QtGui import QStatusTipEvent
+
+    win = MainWindow()
+    win.show()
+    app.processEvents()
+
+    # Contactos (pestaña 0) activa: un mensaje de Calendario (pestaña 1) no la sobrescribe
+    win.say("12 contactos cargados.", tab=0)
+    win.calendar_tab._say("5 eventos en la agenda.")
+    assert win.statusBar().currentMessage() == "12 contactos cargados."
+
+    # Simular que Qt limpia la barra tras abrir un menú o saltar un aviso modal (QStatusTipEvent vacío / clearMessage)
+    app.sendEvent(win, QStatusTipEvent(""))
+    assert win.statusBar().currentMessage() == "12 contactos cargados."
+    win.statusBar().clearMessage()
+    assert win.statusBar().currentMessage() == "12 contactos cargados."
+
+    # Al cambiar a Calendario se muestra el estado propio de Calendario y viceversa
+    win.tabs.setCurrentIndex(1)
+    assert win.statusBar().currentMessage() == "5 eventos en la agenda."
+    win.tabs.setCurrentIndex(0)
+    assert win.statusBar().currentMessage() == "12 contactos cargados."
+    win.close()

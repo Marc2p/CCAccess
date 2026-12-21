@@ -120,10 +120,11 @@ class MainWindow(QMainWindow):
         split.addWidget(left)
         split.addWidget(right)
         split.setStretchFactor(1, 1)
-        self.calendar_tab = CalendarTab(self._run, self.say, self._run_silent)
+        self.calendar_tab = CalendarTab(self._run, lambda text: self.say(text, tab=1), self._run_silent)
         self.tabs = QTabWidget()
         self.tabs.addTab(split, "&Contactos")
         self.tabs.addTab(self.calendar_tab, "C&alendario")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         self.setCentralWidget(self.tabs)
 
         self.setTabOrder(self.book_combo, self.search)
@@ -134,7 +135,11 @@ class MainWindow(QMainWindow):
         self.setTabOrder(self.btn_del, self.detail)
 
         self._build_menu()
-        self.statusBar().showMessage("Listo.")
+        self._tab_status: dict[int, str] = {0: "Listo.", 1: "Listo."}
+        self._current_status = "Listo."
+        # Qt vacía currentMessage() al abrir menús o diálogos modales (p. ej. avisos); restaurarlo mantiene el texto para NVDA.
+        self.statusBar().messageChanged.connect(self._restore_status)
+        self.statusBar().showMessage(self._current_status)
 
     def _build_menu(self) -> None:
         m = self.menuBar().addMenu("&Archivo")
@@ -222,9 +227,25 @@ class MainWindow(QMainWindow):
         self.say("Avisos de eventos activados." if on else "Avisos de eventos desactivados.")
 
     # --- estado -----------------------------------------------------------
-    def say(self, text: str) -> None:
+    def _restore_status(self, msg: str) -> None:
+        if not msg and self._current_status:
+            self.statusBar().showMessage(self._current_status)
+
+    def _show_status(self, text: str, *, announce_now: bool) -> None:
+        self._current_status = text
         self.statusBar().showMessage(text)
-        announce(self.statusBar(), text)
+        if announce_now:
+            announce(self.statusBar(), text)
+
+    def _on_tab_changed(self, idx: int) -> None:
+        self._show_status(self._tab_status.get(idx, "Listo."), announce_now=False)
+
+    def say(self, text: str, *, tab: int | None = None) -> None:
+        if tab is not None:
+            self._tab_status[tab] = text
+            if self.tabs.currentIndex() != tab:
+                return
+        self._show_status(text, announce_now=True)
 
     @Slot(object, object)
     def _do_invoke(self, fn, arg) -> None:
@@ -347,6 +368,7 @@ class MainWindow(QMainWindow):
         ct.cal_combo.clear()
         ct.tree.clear()
         ct.detail.clear()
+        self._tab_status = {0: "Listo.", 1: "Listo."}
         self.say("Datos guardados borrados.")
         QMessageBox.information(self, "CCAccess", "Datos guardados borrados.")
 
@@ -366,12 +388,12 @@ class MainWindow(QMainWindow):
             cal_client.discover_calendars,
             lambda cals: self._on_calendars(cal_client, cals),
             lambda msg: self.say(f"Calendarios: {msg} Si usas iCloud u otro proveedor con otra dirección "
-                                 "para calendarios, indícala en Cuenta."),
+                                 "para calendarios, indícala en Cuenta.", tab=1),
         )
 
     def _on_calendars(self, client: CalDavClient, cals: list[Calendar]) -> None:
         if not cals:
-            self.say("No se encontraron calendarios en esta cuenta.")
+            self.say("No se encontraron calendarios en esta cuenta.", tab=1)
             return
         self.calendar_tab.set_calendars(client, cals)
 
@@ -383,7 +405,7 @@ class MainWindow(QMainWindow):
             self.book_combo.addItem(b.name, b.url)
         self.book_combo.blockSignals(False)
         if not books:
-            self.say("No se encontraron libretas de direcciones.")
+            self.say("No se encontraron libretas de direcciones.", tab=0)
             QMessageBox.information(
                 self,
                 "CCAccess",
@@ -391,7 +413,7 @@ class MainWindow(QMainWindow):
                 "Prueba con otra URL, por ejemplo https://dav.mailbox.org/carddav/",
             )
             return
-        self.say(f"{len(books)} libretas encontradas.")
+        self.say(f"{len(books)} libretas encontradas.", tab=0)
         self._focus_list_next = True
         self._load_contacts()
 
@@ -414,11 +436,11 @@ class MainWindow(QMainWindow):
 
     def _write_contact(self, fn, done_msg: str) -> None:
         def finished(_result) -> None:
-            self.say(done_msg)
+            self.say(done_msg, tab=0)
             self._focus_list_next = True
             self._load_contacts()
 
-        self.say("Guardando…")
+        self.say("Guardando…", tab=0)
         self._run(fn, finished)
 
     def new_contact(self) -> None:
@@ -482,10 +504,10 @@ class MainWindow(QMainWindow):
             "&Importar",
         ):
             return
-        self.say(f"Importando {len(items)} contactos…")
+        self.say(f"Importando {len(items)} contactos…", tab=0)
 
         def done(result) -> None:
-            report_import(self, self.say, result, "contacto", "contactos")
+            report_import(self, lambda t: self.say(t, tab=0), result, "contacto", "contactos")
             self._focus_list_next = True
             self._load_contacts()
 
@@ -493,7 +515,7 @@ class MainWindow(QMainWindow):
 
     def export_contacts(self) -> None:
         if not self.contacts:
-            self.say("No hay contactos que exportar.")
+            self.say("No hay contactos que exportar.", tab=0)
             return
         item = self.list.currentItem()
         current = item.data(CONTACT_ROLE) if item else None
@@ -519,7 +541,7 @@ class MainWindow(QMainWindow):
         except OSError as e:
             QMessageBox.warning(self, "CCAccess", f"No se pudo guardar el archivo: {e}")
             return
-        self.say(f"{len(contacts)} contacto{'s' if len(contacts) != 1 else ''} exportado{'s' if len(contacts) != 1 else ''} a {path}.")
+        self.say(f"{len(contacts)} contacto{'s' if len(contacts) != 1 else ''} exportado{'s' if len(contacts) != 1 else ''} a {path}.", tab=0)
 
     # --- contactos --------------------------------------------------------
     def _load_contacts(self) -> None:
@@ -532,7 +554,7 @@ class MainWindow(QMainWindow):
         self._focus_list_next = False
         self._contacts_req_id += 1
         req_id = self._contacts_req_id
-        self.say("Cargando contactos…")
+        self.say("Cargando contactos…", tab=0)
         self._run(
             lambda: client.fetch_contacts(url),
             lambda contacts: self._on_contacts(contacts, req_id=req_id, focus_list=focus_list),
@@ -545,7 +567,7 @@ class MainWindow(QMainWindow):
             return  # respuesta de una libreta anterior ya reemplazada
         self.contacts = contacts
         self._refresh_list()
-        self.say(f"{len(contacts)} contactos cargados." if contacts else "Esta libreta no tiene contactos.")
+        self.say(f"{len(contacts)} contactos cargados." if contacts else "Esta libreta no tiene contactos.", tab=0)
         # No robar el foco al desplegable de libretas, al buscador ni a la pestaña de calendario.
         if (
             focus_list
